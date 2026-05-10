@@ -34,7 +34,7 @@ Salida esperada:
 - resultados MOT en `outputs/clip.motion.mot.txt`
 
 Este modo usa sustracción de fondo con OpenCV para generar detecciones y luego las pasa a `ByteTrack`.
-Además aprende una máscara de movimiento persistente para suprimir vegetación oscilante y filtra tracks demasiado cortos o demasiado grandes.
+Además aprende una máscara de movimiento persistente para suprimir vegetación oscilante y filtra tracks demasiado cortos o demasiado anclados a zonas con movimiento persistente.
 
 ## Ajustes rápidos
 

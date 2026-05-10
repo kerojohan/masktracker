@@ -24,10 +24,10 @@ def parse_args() -> argparse.Namespace:
         help="Reject detections larger than this fraction of the frame area.",
     )
     parser.add_argument(
-        "--max-contour-area",
+        "--max-persistent-overlap",
         type=float,
-        default=4000.0,
-        help="Reject detections whose contour area is larger than this many pixels.",
+        default=0.35,
+        help="Reject detections when too much of their area overlaps persistent-motion regions.",
     )
     parser.add_argument("--warmup-frames", type=int, default=30, help="Initial frames used to learn the background.")
     parser.add_argument(
@@ -55,6 +55,54 @@ def parse_args() -> argparse.Namespace:
         default=35.0,
         help="Minimum net displacement in pixels before a track is treated as flight.",
     )
+    parser.add_argument(
+        "--max-track-persistent-ratio",
+        type=float,
+        default=0.5,
+        help="Reject tracks that spend too much time inside persistent-motion regions.",
+    )
+    parser.add_argument(
+        "--min-fast-track-frames",
+        type=int,
+        default=999,
+        help="Minimum frames for a fast fly-by confirmation path.",
+    )
+    parser.add_argument(
+        "--fast-flyby-width-height-ratio",
+        type=float,
+        default=9.0,
+        help="Minimum width/height ratio for short horizontal or diagonal fly-bys.",
+    )
+    parser.add_argument(
+        "--fast-flyby-min-displacement",
+        type=float,
+        default=999.0,
+        help="Minimum net displacement in pixels for short fast fly-bys.",
+    )
+    parser.add_argument(
+        "--show-provisional-flybys",
+        action="store_true",
+        default=True,
+        help="Overlay 1-2 frame elongated motion candidates that are not yet stable tracks.",
+    )
+    parser.add_argument(
+        "--provisional-flyby-min-area",
+        type=float,
+        default=350.0,
+        help="Minimum contour area for provisional fly-by overlays.",
+    )
+    parser.add_argument(
+        "--provisional-flyby-min-width-height-ratio",
+        type=float,
+        default=1.8,
+        help="Minimum width/height ratio for provisional fly-by overlays.",
+    )
+    parser.add_argument(
+        "--provisional-flyby-max-persistent-overlap",
+        type=float,
+        default=0.12,
+        help="Maximum persistent-motion overlap for provisional fly-by overlays.",
+    )
     parser.add_argument("--display", action="store_true", help="Show a live preview window while processing.")
     return parser.parse_args()
 
@@ -64,7 +112,8 @@ def detections_from_mask(
     frame_shape: tuple[int, int, int],
     min_area: float,
     max_area_ratio: float,
-    max_contour_area: float,
+    persistent_mask: np.ndarray | None,
+    max_persistent_overlap: float,
 ) -> sv.Detections:
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     frame_area = frame_shape[0] * frame_shape[1]
@@ -76,12 +125,18 @@ def detections_from_mask(
 
     for contour in contours:
         area = cv2.contourArea(contour)
-        if area < min_area or area > max_area or area > max_contour_area:
+        if area < min_area or area > max_area:
             continue
 
         x, y, w, h = cv2.boundingRect(contour)
         if w < 3 or h < 3:
             continue
+
+        if persistent_mask is not None:
+            roi = persistent_mask[y : y + h, x : x + w]
+            overlap_ratio = float(np.count_nonzero(roi)) / float(w * h)
+            if overlap_ratio > max_persistent_overlap:
+                continue
 
         boxes.append([float(x), float(y), float(x + w), float(y + h)])
         confidences.append(min(0.99, 0.5 + (area / max(min_area, 1.0)) * 0.05))
@@ -130,6 +185,7 @@ def mask_out_persistent_motion(mask: np.ndarray, persistent_mask: np.ndarray | N
 def update_track_history(
     history: dict[int, dict[str, float | int]],
     tracked: sv.Detections,
+    persistent_mask: np.ndarray | None,
 ) -> None:
     tracker_ids = tracked.tracker_id if tracked.tracker_id is not None else np.full(len(tracked), -1, dtype=int)
     for xyxy, tracker_id in zip(tracked.xyxy, tracker_ids):
@@ -138,6 +194,15 @@ def update_track_history(
 
         center_x = float((xyxy[0] + xyxy[2]) / 2.0)
         center_y = float((xyxy[1] + xyxy[3]) / 2.0)
+        width = float(xyxy[2] - xyxy[0])
+        height = float(xyxy[3] - xyxy[1])
+        aspect_ratio = max(width / max(height, 1.0), height / max(width, 1.0))
+        width_height_ratio = width / max(height, 1.0)
+        persistent_hit = 0
+        if persistent_mask is not None:
+            px = int(np.clip(round(center_x), 0, persistent_mask.shape[1] - 1))
+            py = int(np.clip(round(center_y), 0, persistent_mask.shape[0] - 1))
+            persistent_hit = int(persistent_mask[py, px] > 0)
         state = history.get(int(tracker_id))
         if state is None:
             history[int(tracker_id)] = {
@@ -146,12 +211,21 @@ def update_track_history(
                 "last_x": center_x,
                 "last_y": center_y,
                 "frames": 1,
+                "persistent_hits": persistent_hit,
+                "persistent_frames": 1 if persistent_mask is not None else 0,
+                "max_aspect_ratio": aspect_ratio,
+                "max_width_height_ratio": width_height_ratio,
             }
             continue
 
         state["last_x"] = center_x
         state["last_y"] = center_y
         state["frames"] = int(state["frames"]) + 1
+        state["persistent_hits"] = int(state["persistent_hits"]) + persistent_hit
+        if persistent_mask is not None:
+            state["persistent_frames"] = int(state["persistent_frames"]) + 1
+        state["max_aspect_ratio"] = max(float(state["max_aspect_ratio"]), aspect_ratio)
+        state["max_width_height_ratio"] = max(float(state["max_width_height_ratio"]), width_height_ratio)
 
 
 def is_confirmed_flight(
@@ -159,6 +233,10 @@ def is_confirmed_flight(
     tracker_id: int,
     min_track_frames: int,
     min_track_displacement: float,
+    max_track_persistent_ratio: float,
+    min_fast_track_frames: int,
+    fast_flyby_width_height_ratio: float,
+    fast_flyby_min_displacement: float,
 ) -> bool:
     state = history.get(tracker_id)
     if state is None:
@@ -174,7 +252,26 @@ def is_confirmed_flight(
             float(state["last_y"]) - float(state["first_y"]),
         )
     )
-    return displacement >= min_track_displacement
+    persistent_frames = int(state["persistent_frames"])
+    persistent_ratio = 0.0
+    if persistent_frames > 0:
+        persistent_ratio = float(state["persistent_hits"]) / float(persistent_frames)
+        if persistent_ratio > max_track_persistent_ratio:
+            return False
+
+    if frames >= min_track_frames and displacement >= min_track_displacement:
+        return True
+
+    max_width_height_ratio = float(state["max_width_height_ratio"])
+    if (
+        frames >= min_fast_track_frames
+        and displacement >= fast_flyby_min_displacement
+        and max_width_height_ratio >= fast_flyby_width_height_ratio
+        and persistent_ratio <= max_track_persistent_ratio
+    ):
+        return True
+
+    return False
 
 
 def annotate_frame(frame: np.ndarray, tracked: sv.Detections) -> np.ndarray:
@@ -198,6 +295,83 @@ def annotate_frame(frame: np.ndarray, tracked: sv.Detections) -> np.ndarray:
             cv2.LINE_AA,
         )
 
+    return annotated
+
+
+def collect_provisional_flybys(
+    mask: np.ndarray,
+    frame_shape: tuple[int, int, int],
+    persistent_mask: np.ndarray | None,
+    min_area: float,
+    max_area_ratio: float,
+    min_width_height_ratio: float,
+    max_persistent_overlap: float,
+) -> list[tuple[int, int, int, int]]:
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    frame_area = frame_shape[0] * frame_shape[1]
+    max_area = frame_area * max_area_ratio
+    boxes: list[tuple[int, int, int, int]] = []
+
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        if area < min_area or area > max_area:
+            continue
+
+        x, y, w, h = cv2.boundingRect(contour)
+        if w < 3 or h < 3:
+            continue
+        if (w / max(h, 1.0)) < min_width_height_ratio:
+            continue
+
+        overlap_ratio = 0.0
+        if persistent_mask is not None:
+            roi = persistent_mask[y : y + h, x : x + w]
+            overlap_ratio = float(np.count_nonzero(roi)) / float(w * h)
+        if overlap_ratio > max_persistent_overlap:
+            continue
+
+        boxes.append((x, y, x + w, y + h))
+
+    return boxes
+
+
+def overlay_provisional_flybys(
+    frame: np.ndarray,
+    boxes: list[tuple[int, int, int, int]],
+    confirmed_boxes: np.ndarray,
+) -> np.ndarray:
+    annotated = frame
+    for box in boxes:
+        x1, y1, x2, y2 = box
+        keep = True
+        for confirmed in confirmed_boxes:
+            xx1 = max(x1, int(confirmed[0]))
+            yy1 = max(y1, int(confirmed[1]))
+            xx2 = min(x2, int(confirmed[2]))
+            yy2 = min(y2, int(confirmed[3]))
+            if xx2 <= xx1 or yy2 <= yy1:
+                continue
+            inter = (xx2 - xx1) * (yy2 - yy1)
+            area_a = (x2 - x1) * (y2 - y1)
+            area_b = max(1, int((confirmed[2] - confirmed[0]) * (confirmed[3] - confirmed[1])))
+            union = area_a + area_b - inter
+            if inter / max(union, 1) > 0.2:
+                keep = False
+                break
+        if not keep:
+            continue
+
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), (255, 255, 0), 2)
+        cv2.putText(
+            annotated,
+            "F?",
+            (x1, max(20, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 0),
+            2,
+            cv2.LINE_AA,
+        )
     return annotated
 
 
@@ -270,10 +444,11 @@ def main() -> int:
                 frame.shape,
                 args.min_area,
                 args.max_area_ratio,
-                args.max_contour_area,
+                persistent_mask,
+                args.max_persistent_overlap,
             )
             tracked = tracker.update(detections)
-            update_track_history(track_history, tracked)
+            update_track_history(track_history, tracked, persistent_mask)
 
             tracker_ids = tracked.tracker_id if tracked.tracker_id is not None else np.full(len(tracked), -1, dtype=int)
             for xyxy, confidence, tracker_id in zip(
@@ -288,6 +463,10 @@ def main() -> int:
                     tracker_id=int(tracker_id),
                     min_track_frames=args.min_track_frames,
                     min_track_displacement=args.min_track_displacement,
+                    max_track_persistent_ratio=args.max_track_persistent_ratio,
+                    min_fast_track_frames=args.min_fast_track_frames,
+                    fast_flyby_width_height_ratio=args.fast_flyby_width_height_ratio,
+                    fast_flyby_min_displacement=args.fast_flyby_min_displacement,
                 ):
                     continue
 
@@ -307,9 +486,25 @@ def main() -> int:
                     tracker_id=int(tracker_id),
                     min_track_frames=args.min_track_frames,
                     min_track_displacement=args.min_track_displacement,
+                    max_track_persistent_ratio=args.max_track_persistent_ratio,
+                    min_fast_track_frames=args.min_fast_track_frames,
+                    fast_flyby_width_height_ratio=args.fast_flyby_width_height_ratio,
+                    fast_flyby_min_displacement=args.fast_flyby_min_displacement,
                 )
             ]
-            annotated = annotate_frame(frame, tracked[confirmed_indices] if confirmed_indices else sv.Detections.empty())
+            confirmed = tracked[confirmed_indices] if confirmed_indices else sv.Detections.empty()
+            annotated = annotate_frame(frame, confirmed)
+            if args.show_provisional_flybys:
+                provisional_boxes = collect_provisional_flybys(
+                    mask=mask,
+                    frame_shape=frame.shape,
+                    persistent_mask=persistent_mask,
+                    min_area=args.provisional_flyby_min_area,
+                    max_area_ratio=args.max_area_ratio,
+                    min_width_height_ratio=args.provisional_flyby_min_width_height_ratio,
+                    max_persistent_overlap=args.provisional_flyby_max_persistent_overlap,
+                )
+                annotated = overlay_provisional_flybys(annotated, provisional_boxes, confirmed.xyxy)
             writer.write(annotated)
 
             if args.display:
