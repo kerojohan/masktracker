@@ -498,7 +498,7 @@ def overlay_mask(
     frame: np.ndarray,
     mask: np.ndarray,
     centroids: list[tuple[float, float]] | None = None,
-    alpha: float = 0.35,
+    alpha: float = 0.5,
 ) -> np.ndarray:
     overlay = frame.copy()
     overlay[mask > 0] = (0, 0, 255)
