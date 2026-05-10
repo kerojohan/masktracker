@@ -508,7 +508,7 @@ def overlay_mask(
         blended[persistent_mask > 0] = frame[persistent_mask > 0]
     if centroids:
         for cx, cy in centroids:
-            cv2.circle(blended, (int(cx), int(cy)), 3, (0, 255, 255), -1)
+            cv2.circle(blended, (int(cx), int(cy)), 6, (0, 255, 255), -1)
     return blended
 
 
