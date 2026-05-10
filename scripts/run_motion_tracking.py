@@ -134,8 +134,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-centroids-per-frame",
         type=int,
-        default=15,
-        help="Cap centroids per frame in the export video, sorted by area descending.",
+        default=12,
+        help="Cap total centroids per frame (tracked first, then raw detection centroids).",
     )
     parser.add_argument("--display", action="store_true", help="Show a live preview window while processing.")
     return parser.parse_args()
@@ -672,11 +672,37 @@ def main() -> int:
             writer.write(annotated)
             if centroid_writer is not None:
                 centroid_frame = np.zeros((height, width), dtype=np.uint8)
-                if detection_centroids:
+                drawn: set[tuple[int, int]] = set()
+
+                for xyxy, t_id in zip(tracked.xyxy, tracker_ids):
+                    if len(drawn) >= args.max_centroids_per_frame:
+                        break
+                    tid = int(t_id)
+                    if tid < 0:
+                        continue
+                    state = track_history.get(tid)
+                    if state is None or int(state["frames"]) < 3:
+                        continue
+                    cx = int((xyxy[0] + xyxy[2]) / 2)
+                    cy = int((xyxy[1] + xyxy[3]) / 2)
+                    key = (cx, cy)
+                    if key in drawn:
+                        continue
+                    drawn.add(key)
+                    cv2.circle(centroid_frame, key, 5, 255, -1)
+
+                if detection_centroids and len(drawn) < args.max_centroids_per_frame:
                     areas = [(x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in detections.xyxy]
                     ranked = sorted(zip(detection_centroids, areas), key=lambda t: t[1], reverse=True)
-                    for (cx, cy), _ in ranked[: args.max_centroids_per_frame]:
-                        cv2.circle(centroid_frame, (int(cx), int(cy)), 5, 255, -1)
+                    for (cx, cy), _ in ranked:
+                        if len(drawn) >= args.max_centroids_per_frame:
+                            break
+                        key = (int(cx), int(cy))
+                        if key in drawn:
+                            continue
+                        drawn.add(key)
+                        cv2.circle(centroid_frame, key, 5, 255, -1)
+
                 centroid_writer.write(centroid_frame)
 
             if args.display:
