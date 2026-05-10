@@ -103,6 +103,12 @@ def parse_args() -> argparse.Namespace:
         default=0.12,
         help="Maximum persistent-motion overlap for provisional fly-by overlays.",
     )
+    parser.add_argument(
+        "--provisional-min-frames",
+        type=int,
+        default=2,
+        help="Minimum consecutive detections before showing a provisional F? track.",
+    )
     parser.add_argument("--display", action="store_true", help="Show a live preview window while processing.")
     return parser.parse_args()
 
@@ -274,7 +280,13 @@ def is_confirmed_flight(
     return False
 
 
-def annotate_frame(frame: np.ndarray, tracked: sv.Detections) -> np.ndarray:
+def annotate_frame(
+    frame: np.ndarray,
+    tracked: sv.Detections,
+    confirmed_ids: set[int],
+    provisional_ids: set[int],
+    history: dict[int, dict[str, float | int]],
+) -> np.ndarray:
     annotated = frame.copy()
     tracker_ids = tracked.tracker_id if tracked.tracker_id is not None else np.full(len(tracked), -1, dtype=int)
 
@@ -282,20 +294,78 @@ def annotate_frame(frame: np.ndarray, tracked: sv.Detections) -> np.ndarray:
         if tracker_id < 0:
             continue
 
+        tid = int(tracker_id)
         x1, y1, x2, y2 = xyxy.tolist()
-        cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 255), 2)
+
+        if tid in confirmed_ids:
+            color = (0, 255, 255)
+            label = f"ID {tid}"
+        elif tid in provisional_ids:
+            color = (255, 255, 0)
+            state = history.get(tid)
+            frames = int(state["frames"]) if state else 0
+            label = f"F? {tid} ({frames}f)"
+        else:
+            continue
+
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
         cv2.putText(
             annotated,
-            f"ID {int(tracker_id)}",
+            label,
             (x1, max(20, y1 - 8)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
-            (0, 255, 255),
+            color,
             2,
             cv2.LINE_AA,
         )
 
     return annotated
+
+
+def classify_tracked_objects(
+    tracked: sv.Detections,
+    history: dict[int, dict[str, float | int]],
+    min_track_frames: int,
+    min_track_displacement: float,
+    max_track_persistent_ratio: float,
+    min_fast_track_frames: int,
+    fast_flyby_width_height_ratio: float,
+    fast_flyby_min_displacement: float,
+    provisional_min_frames: int,
+    provisional_min_width_height_ratio: float,
+) -> tuple[set[int], set[int]]:
+    tracker_ids_arr = tracked.tracker_id if tracked.tracker_id is not None else np.full(len(tracked), -1, dtype=int)
+    confirmed: set[int] = set()
+    provisional: set[int] = set()
+
+    for tracker_id in tracker_ids_arr:
+        if tracker_id < 0:
+            continue
+        tid = int(tracker_id)
+        state = history.get(tid)
+        if state is None:
+            continue
+
+        frames = int(state["frames"])
+        if frames < 1:
+            continue
+
+        if is_confirmed_flight(
+            history=history,
+            tracker_id=tid,
+            min_track_frames=min_track_frames,
+            min_track_displacement=min_track_displacement,
+            max_track_persistent_ratio=max_track_persistent_ratio,
+            min_fast_track_frames=min_fast_track_frames,
+            fast_flyby_width_height_ratio=fast_flyby_width_height_ratio,
+            fast_flyby_min_displacement=fast_flyby_min_displacement,
+        ):
+            confirmed.add(tid)
+        elif frames >= provisional_min_frames and float(state["max_width_height_ratio"]) >= provisional_min_width_height_ratio:
+            provisional.add(tid)
+
+    return confirmed, provisional
 
 
 def collect_provisional_flybys(
@@ -335,32 +405,37 @@ def collect_provisional_flybys(
     return boxes
 
 
+def _iou_any(box: tuple[int, int, int, int], others: np.ndarray, threshold: float) -> bool:
+    if others.size == 0:
+        return False
+    x1, y1, x2, y2 = box
+    area_a = (x2 - x1) * (y2 - y1)
+    for other in others:
+        xx1 = max(x1, int(other[0]))
+        yy1 = max(y1, int(other[1]))
+        xx2 = min(x2, int(other[2]))
+        yy2 = min(y2, int(other[3]))
+        if xx2 <= xx1 or yy2 <= yy1:
+            continue
+        inter = (xx2 - xx1) * (yy2 - yy1)
+        area_b = max(1, int((other[2] - other[0]) * (other[3] - other[1])))
+        union = area_a + area_b - inter
+        if inter / max(union, 1) > threshold:
+            return True
+    return False
+
+
 def overlay_provisional_flybys(
     frame: np.ndarray,
     boxes: list[tuple[int, int, int, int]],
-    confirmed_boxes: np.ndarray,
+    tracked_boxes: np.ndarray,
 ) -> np.ndarray:
     annotated = frame
     for box in boxes:
-        x1, y1, x2, y2 = box
-        keep = True
-        for confirmed in confirmed_boxes:
-            xx1 = max(x1, int(confirmed[0]))
-            yy1 = max(y1, int(confirmed[1]))
-            xx2 = min(x2, int(confirmed[2]))
-            yy2 = min(y2, int(confirmed[3]))
-            if xx2 <= xx1 or yy2 <= yy1:
-                continue
-            inter = (xx2 - xx1) * (yy2 - yy1)
-            area_a = (x2 - x1) * (y2 - y1)
-            area_b = max(1, int((confirmed[2] - confirmed[0]) * (confirmed[3] - confirmed[1])))
-            union = area_a + area_b - inter
-            if inter / max(union, 1) > 0.2:
-                keep = False
-                break
-        if not keep:
+        if _iou_any(box, tracked_boxes, 0.2):
             continue
 
+        x1, y1, x2, y2 = box
         cv2.rectangle(annotated, (x1, y1), (x2, y2), (255, 255, 0), 2)
         cv2.putText(
             annotated,
@@ -450,24 +525,26 @@ def main() -> int:
             tracked = tracker.update(detections)
             update_track_history(track_history, tracked, persistent_mask)
 
+            confirmed_ids, provisional_ids = classify_tracked_objects(
+                tracked=tracked,
+                history=track_history,
+                min_track_frames=args.min_track_frames,
+                min_track_displacement=args.min_track_displacement,
+                max_track_persistent_ratio=args.max_track_persistent_ratio,
+                min_fast_track_frames=args.min_fast_track_frames,
+                fast_flyby_width_height_ratio=args.fast_flyby_width_height_ratio,
+                fast_flyby_min_displacement=args.fast_flyby_min_displacement,
+                provisional_min_frames=args.provisional_min_frames,
+                provisional_min_width_height_ratio=args.provisional_flyby_min_width_height_ratio,
+            )
+
             tracker_ids = tracked.tracker_id if tracked.tracker_id is not None else np.full(len(tracked), -1, dtype=int)
             for xyxy, confidence, tracker_id in zip(
                 tracked.xyxy,
                 tracked.confidence if tracked.confidence is not None else np.ones(len(tracked), dtype=np.float32),
                 tracker_ids,
             ):
-                if tracker_id < 0:
-                    continue
-                if not is_confirmed_flight(
-                    history=track_history,
-                    tracker_id=int(tracker_id),
-                    min_track_frames=args.min_track_frames,
-                    min_track_displacement=args.min_track_displacement,
-                    max_track_persistent_ratio=args.max_track_persistent_ratio,
-                    min_fast_track_frames=args.min_fast_track_frames,
-                    fast_flyby_width_height_ratio=args.fast_flyby_width_height_ratio,
-                    fast_flyby_min_displacement=args.fast_flyby_min_displacement,
-                ):
+                if int(tracker_id) not in confirmed_ids:
                     continue
 
                 x1, y1, x2, y2 = xyxy.tolist()
@@ -480,20 +557,18 @@ def main() -> int:
             confirmed_indices = [
                 index
                 for index, tracker_id in enumerate(tracker_ids)
-                if tracker_id >= 0
-                and is_confirmed_flight(
-                    history=track_history,
-                    tracker_id=int(tracker_id),
-                    min_track_frames=args.min_track_frames,
-                    min_track_displacement=args.min_track_displacement,
-                    max_track_persistent_ratio=args.max_track_persistent_ratio,
-                    min_fast_track_frames=args.min_fast_track_frames,
-                    fast_flyby_width_height_ratio=args.fast_flyby_width_height_ratio,
-                    fast_flyby_min_displacement=args.fast_flyby_min_displacement,
-                )
+                if int(tracker_id) in confirmed_ids
             ]
-            confirmed = tracked[confirmed_indices] if confirmed_indices else sv.Detections.empty()
-            annotated = annotate_frame(frame, confirmed)
+            provisional_indices = [
+                index
+                for index, tracker_id in enumerate(tracker_ids)
+                if int(tracker_id) in provisional_ids
+            ]
+            tracked_drawn = np.concatenate(
+                [tracked[confirmed_indices].xyxy, tracked[provisional_indices].xyxy]
+            ) if (confirmed_indices or provisional_indices) else np.empty((0, 4), dtype=np.float32)
+
+            annotated = annotate_frame(frame, tracked, confirmed_ids, provisional_ids, track_history)
             if args.show_provisional_flybys:
                 provisional_boxes = collect_provisional_flybys(
                     mask=mask,
@@ -504,7 +579,7 @@ def main() -> int:
                     min_width_height_ratio=args.provisional_flyby_min_width_height_ratio,
                     max_persistent_overlap=args.provisional_flyby_max_persistent_overlap,
                 )
-                annotated = overlay_provisional_flybys(annotated, provisional_boxes, confirmed.xyxy)
+                annotated = overlay_provisional_flybys(annotated, provisional_boxes, tracked_drawn)
             writer.write(annotated)
 
             if args.display:
@@ -516,7 +591,10 @@ def main() -> int:
     finally:
         cap.release()
         writer.release()
-        cv2.destroyAllWindows()
+        try:
+            cv2.destroyAllWindows()
+        except cv2.error:
+            pass
 
     output_mot.write_text("\n".join(mot_lines) + ("\n" if mot_lines else ""), encoding="utf-8")
     print(f"Processed {frame_index} frames")
