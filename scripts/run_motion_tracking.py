@@ -139,7 +139,25 @@ def parse_args() -> argparse.Namespace:
         default=12,
         help="Cap total centroids per frame (tracked first, then raw detection centroids).",
     )
+    parser.add_argument(
+        "--merge-centroids-distance",
+        type=float,
+        default=0.0,
+        help="Merge centroids within this pixel distance (0 = disabled).",
+    )
     parser.add_argument("--display", action="store_true", help="Show a live preview window while processing.")
+    parser.add_argument(
+        "--overlay-fast-tracks",
+        type=Path,
+        default=None,
+        help="Path to bat_tracker events.csv. Overlays high-speed track centroids onto the original --input video.",
+    )
+    parser.add_argument(
+        "--overlay-min-speed",
+        type=float,
+        default=300.0,
+        help="Minimum speed (px/s) for a track to be overlaid with --overlay-fast-tracks.",
+    )
     return parser.parse_args()
 
 
@@ -724,6 +742,29 @@ def main() -> int:
                         drawn.add(key)
                         cv2.circle(centroid_frame, key, 5, 255, -1)
 
+                if args.merge_centroids_distance > 0 and len(drawn) > 1:
+                    points = list(drawn)
+                    clusters: list[list[tuple[int, int]]] = []
+                    used = [False] * len(points)
+                    for i in range(len(points)):
+                        if used[i]:
+                            continue
+                        cluster = [points[i]]
+                        used[i] = True
+                        for j in range(i + 1, len(points)):
+                            if used[j]:
+                                continue
+                            if np.hypot(points[i][0] - points[j][0], points[i][1] - points[j][1]) <= args.merge_centroids_distance:
+                                cluster.append(points[j])
+                                used[j] = True
+                        clusters.append(cluster)
+
+                    centroid_frame.fill(0)
+                    for cluster in clusters:
+                        cx = int(round(sum(p[0] for p in cluster) / len(cluster)))
+                        cy = int(round(sum(p[1] for p in cluster) / len(cluster)))
+                        cv2.circle(centroid_frame, (cx, cy), 5, 255, -1)
+
                 centroid_writer.write(centroid_frame)
 
             if args.display:
@@ -751,7 +792,81 @@ def main() -> int:
     print(f"Tracks written: {len(mot_lines)}")
     if centroid_writer is not None:
         print(f"Centroid video: {centroid_video}")
+
+    if args.overlay_fast_tracks:
+        overlay_fast_tracks_on_video(
+            events_csv=args.overlay_fast_tracks,
+            input_video=video_path,
+            output_dir=output_dir,
+            min_speed=args.overlay_min_speed,
+        )
     return 0
+
+
+def overlay_fast_tracks_on_video(
+    events_csv: Path,
+    input_video: Path,
+    output_dir: Path,
+    min_speed: float = 300.0,
+) -> None:
+    import csv as csv_module
+
+    tracks_csv = events_csv.parent / "tracks.csv"
+    if not tracks_csv.exists():
+        print(f"WARNING: tracks.csv not found at {tracks_csv}, skipping overlay")
+        return
+
+    fast_ids: set[str] = set()
+    with open(events_csv) as f:
+        for row in csv_module.DictReader(f):
+            if float(row.get("mean_speed_px_sec", 0)) >= min_speed:
+                fast_ids.add(row["track_id"])
+
+    if not fast_ids:
+        print(f"No tracks with speed >= {min_speed} px/s")
+        return
+
+    frames_map: dict[int, list[tuple[int, int, str]]] = {}
+    with open(tracks_csv) as f:
+        for row in csv_module.DictReader(f):
+            tid = row["track_id"]
+            if tid not in fast_ids:
+                continue
+            frame = int(row["frame"])
+            x = int(float(row["x"]))
+            y = int(float(row["y"]))
+            frames_map.setdefault(frame, []).append((x, y, tid))
+
+    cap = cv2.VideoCapture(str(input_video))
+    if not cap.isOpened():
+        print(f"WARNING: cannot open {input_video}")
+        return
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    out_path = output_dir / f"{input_video.stem}.fast_tracks_overlay.mp4"
+    writer_out = cv2.VideoWriter(
+        str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height)
+    )
+
+    frame_idx = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        pts = frames_map.get(frame_idx, [])
+        for x, y, tid in pts:
+            cv2.circle(frame, (x, y), 8, (0, 255, 255), -1)
+            cv2.putText(frame, tid, (x + 10, y - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2, cv2.LINE_AA)
+        writer_out.write(frame)
+        frame_idx += 1
+
+    cap.release()
+    writer_out.release()
+    print(f"Fast-track overlay video: {out_path}")
+    print(f"  {len(fast_ids)} tracks with speed >= {min_speed} px/s")
 
 
 if __name__ == "__main__":
