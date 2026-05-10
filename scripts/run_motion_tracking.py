@@ -676,46 +676,45 @@ def main() -> int:
             writer.write(annotated)
             if centroid_writer is not None:
                 centroid_frame = np.zeros((height, width), dtype=np.uint8)
-                if persistent_mask is not None:
-                    drawn: set[tuple[int, int]] = set()
+                drawn: set[tuple[int, int]] = set()
 
-                    for xyxy, t_id in zip(tracked.xyxy, tracker_ids):
+                for xyxy, t_id in zip(tracked.xyxy, tracker_ids):
+                    if len(drawn) >= args.max_centroids_per_frame:
+                        break
+                    tid = int(t_id)
+                    if tid < 0:
+                        continue
+                    state = track_history.get(tid)
+                    if state is None or int(state["frames"]) < 3:
+                        continue
+                    disp = float(np.hypot(
+                        float(state["last_x"]) - float(state["first_x"]),
+                        float(state["last_y"]) - float(state["first_y"]),
+                    ))
+                    frames = int(state["frames"])
+                    if disp < 5.0:
+                        continue
+                    if frames >= 5 and disp < max(30.0, float(frames) * 6.0):
+                        continue
+                    cx = int((xyxy[0] + xyxy[2]) / 2)
+                    cy = int((xyxy[1] + xyxy[3]) / 2)
+                    key = (cx, cy)
+                    if key in drawn:
+                        continue
+                    drawn.add(key)
+                    cv2.circle(centroid_frame, key, 5, 255, -1)
+
+                if detection_centroids and len(drawn) < args.max_centroids_per_frame:
+                    areas = [(x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in detections.xyxy]
+                    ranked = sorted(zip(detection_centroids, areas), key=lambda t: t[1], reverse=True)
+                    for (cx, cy), _ in ranked:
                         if len(drawn) >= args.max_centroids_per_frame:
                             break
-                        tid = int(t_id)
-                        if tid < 0:
-                            continue
-                        state = track_history.get(tid)
-                        if state is None or int(state["frames"]) < 3:
-                            continue
-                        disp = float(np.hypot(
-                            float(state["last_x"]) - float(state["first_x"]),
-                            float(state["last_y"]) - float(state["first_y"]),
-                        ))
-                        frames = int(state["frames"])
-                        if disp < 5.0:
-                            continue
-                        if frames >= 5 and disp < max(30.0, float(frames) * 6.0):
-                            continue
-                        cx = int((xyxy[0] + xyxy[2]) / 2)
-                        cy = int((xyxy[1] + xyxy[3]) / 2)
-                        key = (cx, cy)
+                        key = (int(cx), int(cy))
                         if key in drawn:
                             continue
                         drawn.add(key)
                         cv2.circle(centroid_frame, key, 5, 255, -1)
-
-                    if detection_centroids and len(drawn) < args.max_centroids_per_frame:
-                        areas = [(x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in detections.xyxy]
-                        ranked = sorted(zip(detection_centroids, areas), key=lambda t: t[1], reverse=True)
-                        for (cx, cy), _ in ranked:
-                            if len(drawn) >= args.max_centroids_per_frame:
-                                break
-                            key = (int(cx), int(cy))
-                            if key in drawn:
-                                continue
-                            drawn.add(key)
-                            cv2.circle(centroid_frame, key, 5, 255, -1)
 
                 centroid_writer.write(centroid_frame)
 
