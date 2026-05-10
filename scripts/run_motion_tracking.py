@@ -498,11 +498,14 @@ def overlay_mask(
     frame: np.ndarray,
     mask: np.ndarray,
     centroids: list[tuple[float, float]] | None = None,
+    persistent_mask: np.ndarray | None = None,
     alpha: float = 0.5,
 ) -> np.ndarray:
     overlay = frame.copy()
     overlay[mask > 0] = (0, 0, 255)
     blended = cv2.addWeighted(frame, 1.0 - alpha, overlay, alpha, 0)
+    if persistent_mask is not None:
+        blended[persistent_mask > 0] = (0, 0, 0)
     if centroids:
         for cx, cy in centroids:
             cv2.circle(blended, (int(cx), int(cy)), 3, (0, 255, 255), -1)
@@ -630,7 +633,7 @@ def main() -> int:
             ) if (confirmed_indices or provisional_indices) else np.empty((0, 4), dtype=np.float32)
 
             if args.show_mask:
-                annotated = overlay_mask(frame, mask, detection_centroids)
+                annotated = overlay_mask(frame, mask, detection_centroids, persistent_mask)
             else:
                 annotated = annotate_frame(frame, tracked, confirmed_ids, provisional_ids, track_history)
                 if args.show_provisional_flybys:
