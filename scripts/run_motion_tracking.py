@@ -131,6 +131,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Export a binary video (black bg, white centroids) for downstream tracking.",
     )
+    parser.add_argument(
+        "--max-centroids-per-frame",
+        type=int,
+        default=15,
+        help="Cap centroids per frame in the export video, sorted by area descending.",
+    )
     parser.add_argument("--display", action="store_true", help="Show a live preview window while processing.")
     return parser.parse_args()
 
@@ -666,17 +672,11 @@ def main() -> int:
             writer.write(annotated)
             if centroid_writer is not None:
                 centroid_frame = np.zeros((height, width), dtype=np.uint8)
-                drawn_ids: set[int] = set()
-                for xyxy, t_id in zip(tracked.xyxy, tracker_ids):
-                    tid = int(t_id)
-                    if tid < 0 or tid in drawn_ids:
-                        continue
-                    if tid not in confirmed_ids and tid not in provisional_ids:
-                        continue
-                    drawn_ids.add(tid)
-                    cx = int((xyxy[0] + xyxy[2]) / 2)
-                    cy = int((xyxy[1] + xyxy[3]) / 2)
-                    cv2.circle(centroid_frame, (cx, cy), 5, 255, -1)
+                if detection_centroids:
+                    areas = [(x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in detections.xyxy]
+                    ranked = sorted(zip(detection_centroids, areas), key=lambda t: t[1], reverse=True)
+                    for (cx, cy), _ in ranked[: args.max_centroids_per_frame]:
+                        cv2.circle(centroid_frame, (int(cx), int(cy)), 5, 255, -1)
                 centroid_writer.write(centroid_frame)
 
             if args.display:
