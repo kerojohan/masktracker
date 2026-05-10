@@ -23,12 +23,49 @@ def parse_args() -> argparse.Namespace:
         default=0.05,
         help="Reject detections larger than this fraction of the frame area.",
     )
+    parser.add_argument(
+        "--max-contour-area",
+        type=float,
+        default=4000.0,
+        help="Reject detections whose contour area is larger than this many pixels.",
+    )
     parser.add_argument("--warmup-frames", type=int, default=30, help="Initial frames used to learn the background.")
+    parser.add_argument(
+        "--persistent-motion-threshold",
+        type=float,
+        default=0.18,
+        help="Mask pixels that stay active above this ratio after warmup.",
+    )
+    parser.add_argument(
+        "--persistent-motion-dilation",
+        type=int,
+        default=9,
+        help="Dilation kernel size used when expanding persistent-motion areas.",
+    )
+    parser.add_argument(
+        "--persistent-motion-update-interval",
+        type=int,
+        default=15,
+        help="Recompute the persistent-motion mask every N frames after warmup.",
+    )
+    parser.add_argument("--min-track-frames", type=int, default=4, help="Minimum detections before showing a track.")
+    parser.add_argument(
+        "--min-track-displacement",
+        type=float,
+        default=35.0,
+        help="Minimum net displacement in pixels before a track is treated as flight.",
+    )
     parser.add_argument("--display", action="store_true", help="Show a live preview window while processing.")
     return parser.parse_args()
 
 
-def detections_from_mask(mask: np.ndarray, frame_shape: tuple[int, int, int], min_area: float, max_area_ratio: float) -> sv.Detections:
+def detections_from_mask(
+    mask: np.ndarray,
+    frame_shape: tuple[int, int, int],
+    min_area: float,
+    max_area_ratio: float,
+    max_contour_area: float,
+) -> sv.Detections:
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     frame_area = frame_shape[0] * frame_shape[1]
     max_area = frame_area * max_area_ratio
@@ -39,7 +76,7 @@ def detections_from_mask(mask: np.ndarray, frame_shape: tuple[int, int, int], mi
 
     for contour in contours:
         area = cv2.contourArea(contour)
-        if area < min_area or area > max_area:
+        if area < min_area or area > max_area or area > max_contour_area:
             continue
 
         x, y, w, h = cv2.boundingRect(contour)
@@ -68,6 +105,76 @@ def prepare_mask(frame: np.ndarray, subtractor: cv2.BackgroundSubtractor, learni
     fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
     fg_mask = cv2.dilate(fg_mask, kernel, iterations=2)
     return fg_mask
+
+
+def update_persistent_motion_mask(
+    motion_hits: np.ndarray,
+    observed_frames: int,
+    threshold: float,
+    dilation: int,
+) -> np.ndarray:
+    persistent = ((motion_hits / max(observed_frames, 1)) >= threshold).astype(np.uint8) * 255
+    kernel_size = max(1, dilation)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    persistent = cv2.morphologyEx(persistent, cv2.MORPH_OPEN, kernel)
+    persistent = cv2.dilate(persistent, kernel, iterations=1)
+    return persistent
+
+
+def mask_out_persistent_motion(mask: np.ndarray, persistent_mask: np.ndarray | None) -> np.ndarray:
+    if persistent_mask is None:
+        return mask
+    return cv2.bitwise_and(mask, cv2.bitwise_not(persistent_mask))
+
+
+def update_track_history(
+    history: dict[int, dict[str, float | int]],
+    tracked: sv.Detections,
+) -> None:
+    tracker_ids = tracked.tracker_id if tracked.tracker_id is not None else np.full(len(tracked), -1, dtype=int)
+    for xyxy, tracker_id in zip(tracked.xyxy, tracker_ids):
+        if tracker_id < 0:
+            continue
+
+        center_x = float((xyxy[0] + xyxy[2]) / 2.0)
+        center_y = float((xyxy[1] + xyxy[3]) / 2.0)
+        state = history.get(int(tracker_id))
+        if state is None:
+            history[int(tracker_id)] = {
+                "first_x": center_x,
+                "first_y": center_y,
+                "last_x": center_x,
+                "last_y": center_y,
+                "frames": 1,
+            }
+            continue
+
+        state["last_x"] = center_x
+        state["last_y"] = center_y
+        state["frames"] = int(state["frames"]) + 1
+
+
+def is_confirmed_flight(
+    history: dict[int, dict[str, float | int]],
+    tracker_id: int,
+    min_track_frames: int,
+    min_track_displacement: float,
+) -> bool:
+    state = history.get(tracker_id)
+    if state is None:
+        return False
+
+    frames = int(state["frames"])
+    if frames < min_track_frames:
+        return False
+
+    displacement = float(
+        np.hypot(
+            float(state["last_x"]) - float(state["first_x"]),
+            float(state["last_y"]) - float(state["first_y"]),
+        )
+    )
+    return displacement >= min_track_displacement
 
 
 def annotate_frame(frame: np.ndarray, tracked: sv.Detections) -> np.ndarray:
@@ -129,6 +236,10 @@ def main() -> int:
 
     mot_lines: list[str] = []
     frame_index = 0
+    track_history: dict[int, dict[str, float | int]] = {}
+    motion_hits = np.zeros((height, width), dtype=np.uint16)
+    persistent_mask: np.ndarray | None = None
+    post_warmup_frames = 0
 
     try:
         while True:
@@ -137,9 +248,32 @@ def main() -> int:
                 break
 
             learning_rate = 0.05 if frame_index < args.warmup_frames else 0.001
-            mask = prepare_mask(frame, subtractor, learning_rate)
-            detections = detections_from_mask(mask, frame.shape, args.min_area, args.max_area_ratio)
+            raw_mask = prepare_mask(frame, subtractor, learning_rate)
+
+            if frame_index >= args.warmup_frames:
+                motion_hits[raw_mask > 0] += 1
+                post_warmup_frames += 1
+                if (
+                    post_warmup_frames >= args.persistent_motion_update_interval
+                    and post_warmup_frames % args.persistent_motion_update_interval == 0
+                ):
+                    persistent_mask = update_persistent_motion_mask(
+                        motion_hits=motion_hits,
+                        observed_frames=post_warmup_frames,
+                        threshold=args.persistent_motion_threshold,
+                        dilation=args.persistent_motion_dilation,
+                    )
+
+            mask = mask_out_persistent_motion(raw_mask, persistent_mask)
+            detections = detections_from_mask(
+                mask,
+                frame.shape,
+                args.min_area,
+                args.max_area_ratio,
+                args.max_contour_area,
+            )
             tracked = tracker.update(detections)
+            update_track_history(track_history, tracked)
 
             tracker_ids = tracked.tracker_id if tracked.tracker_id is not None else np.full(len(tracked), -1, dtype=int)
             for xyxy, confidence, tracker_id in zip(
@@ -149,6 +283,13 @@ def main() -> int:
             ):
                 if tracker_id < 0:
                     continue
+                if not is_confirmed_flight(
+                    history=track_history,
+                    tracker_id=int(tracker_id),
+                    min_track_frames=args.min_track_frames,
+                    min_track_displacement=args.min_track_displacement,
+                ):
+                    continue
 
                 x1, y1, x2, y2 = xyxy.tolist()
                 width_box = x2 - x1
@@ -157,7 +298,18 @@ def main() -> int:
                     f"{frame_index + 1},{int(tracker_id)},{x1:.2f},{y1:.2f},{width_box:.2f},{height_box:.2f},{float(confidence):.4f},-1,-1,-1"
                 )
 
-            annotated = annotate_frame(frame, tracked)
+            confirmed_indices = [
+                index
+                for index, tracker_id in enumerate(tracker_ids)
+                if tracker_id >= 0
+                and is_confirmed_flight(
+                    history=track_history,
+                    tracker_id=int(tracker_id),
+                    min_track_frames=args.min_track_frames,
+                    min_track_displacement=args.min_track_displacement,
+                )
+            ]
+            annotated = annotate_frame(frame, tracked[confirmed_indices] if confirmed_indices else sv.Detections.empty())
             writer.write(annotated)
 
             if args.display:

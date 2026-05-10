@@ -34,6 +34,7 @@ Salida esperada:
 - resultados MOT en `outputs/clip.motion.mot.txt`
 
 Este modo usa sustracción de fondo con OpenCV para generar detecciones y luego las pasa a `ByteTrack`.
+Además aprende una máscara de movimiento persistente para suprimir vegetación oscilante y filtra tracks demasiado cortos o demasiado grandes.
 
 ## Ajustes rápidos
 
@@ -41,3 +42,4 @@ Este modo usa sustracción de fondo con OpenCV para generar detecciones y luego 
 - Cambiar tracker: `uv run python scripts/run_tracking.py --tracker botsort`
 - Ver preview: `uv run python scripts/run_tracking.py --display`
 - Reducir ruido del tracking por movimiento: `uv run python scripts/run_motion_tracking.py --min-area 150 --warmup-frames 45`
+- Ajuste usado para este clip: `uv run python scripts/run_motion_tracking.py --persistent-motion-threshold 0.08 --persistent-motion-dilation 17 --min-track-displacement 45`
