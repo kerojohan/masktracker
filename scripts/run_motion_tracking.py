@@ -109,8 +109,39 @@ def parse_args() -> argparse.Namespace:
         default=2,
         help="Minimum consecutive detections before showing a provisional F? track.",
     )
+    parser.add_argument(
+        "--thin-track-aspect",
+        type=float,
+        default=4.0,
+        help="Aspect ratio threshold above which a thin blob gets relaxed area/dimension checks.",
+    )
+    parser.add_argument(
+        "--thin-track-area-fraction",
+        type=float,
+        default=0.4,
+        help="Fraction of min_area that a thin (high-aspect) blob must meet.",
+    )
     parser.add_argument("--display", action="store_true", help="Show a live preview window while processing.")
     return parser.parse_args()
+
+
+def _shape_passes(
+    w: int, h: int,
+    contour_area: float,
+    min_area: float,
+    max_area: float,
+    thin_track_aspect: float,
+    thin_track_area_fraction: float,
+) -> bool:
+    if w < 2 or h < 2:
+        return False
+    if contour_area > max_area:
+        return False
+    if contour_area < min_area:
+        aspect_ratio = max(w / max(h, 1.0), h / max(w, 1.0))
+        if aspect_ratio < thin_track_aspect or contour_area < min_area * thin_track_area_fraction:
+            return False
+    return True
 
 
 def detections_from_mask(
@@ -120,6 +151,8 @@ def detections_from_mask(
     max_area_ratio: float,
     persistent_mask: np.ndarray | None,
     max_persistent_overlap: float,
+    thin_track_aspect: float,
+    thin_track_area_fraction: float,
 ) -> sv.Detections:
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     frame_area = frame_shape[0] * frame_shape[1]
@@ -130,22 +163,21 @@ def detections_from_mask(
     class_ids: list[int] = []
 
     for contour in contours:
-        area = cv2.contourArea(contour)
-        if area < min_area or area > max_area:
-            continue
-
+        contour_area = cv2.contourArea(contour)
         x, y, w, h = cv2.boundingRect(contour)
-        if w < 3 or h < 3:
+        if not _shape_passes(int(w), int(h), contour_area, min_area, max_area, thin_track_aspect, thin_track_area_fraction):
             continue
 
         if persistent_mask is not None:
-            roi = persistent_mask[y : y + h, x : x + w]
-            overlap_ratio = float(np.count_nonzero(roi)) / float(w * h)
+            h_int = int(max(1, h))
+            w_int = int(max(1, w))
+            roi = persistent_mask[int(y) : int(y) + h_int, int(x) : int(x) + w_int]
+            overlap_ratio = float(np.count_nonzero(roi)) / float(w_int * h_int)
             if overlap_ratio > max_persistent_overlap:
                 continue
 
         boxes.append([float(x), float(y), float(x + w), float(y + h)])
-        confidences.append(min(0.99, 0.5 + (area / max(min_area, 1.0)) * 0.05))
+        confidences.append(min(0.99, 0.5 + (contour_area / max(min_area, 1.0)) * 0.05))
         class_ids.append(0)
 
     if not boxes:
@@ -388,7 +420,7 @@ def collect_provisional_flybys(
             continue
 
         x, y, w, h = cv2.boundingRect(contour)
-        if w < 3 or h < 3:
+        if w < 2 or h < 2:
             continue
         if (w / max(h, 1.0)) < min_width_height_ratio:
             continue
@@ -477,9 +509,9 @@ def main() -> int:
     subtractor = cv2.createBackgroundSubtractorMOG2(history=200, varThreshold=32, detectShadows=False)
     tracker = ByteTrackTracker(
         high_conf_det_threshold=0.1,
-        minimum_iou_threshold=0.2,
+        minimum_iou_threshold=0.1,
         minimum_consecutive_frames=1,
-        lost_track_buffer=15,
+        lost_track_buffer=30,
         track_activation_threshold=0.1,
     )
 
@@ -521,6 +553,8 @@ def main() -> int:
                 args.max_area_ratio,
                 persistent_mask,
                 args.max_persistent_overlap,
+                args.thin_track_aspect,
+                args.thin_track_area_fraction,
             )
             tracked = tracker.update(detections)
             update_track_history(track_history, tracked, persistent_mask)
