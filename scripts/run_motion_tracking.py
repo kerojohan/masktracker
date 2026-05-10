@@ -126,6 +126,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Overlay filtered motion mask (red), persistent vegetation zones (blue), and detection centroids (yellow).",
     )
+    parser.add_argument(
+        "--export-centroid-video",
+        action="store_true",
+        help="Export a binary video (black bg, white centroids) for downstream tracking.",
+    )
     parser.add_argument("--display", action="store_true", help="Show a live preview window while processing.")
     return parser.parse_args()
 
@@ -536,6 +541,17 @@ def main() -> int:
         (width, height),
     )
 
+    centroid_writer = None
+    if args.export_centroid_video:
+        centroid_video = OUTPUT_DIR / "clip.centroids.mp4"
+        centroid_writer = cv2.VideoWriter(
+            str(centroid_video),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (width, height),
+            isColor=False,
+        )
+
     subtractor = cv2.createBackgroundSubtractorMOG2(history=200, varThreshold=32, detectShadows=False)
     tracker = ByteTrackTracker(
         high_conf_det_threshold=0.1,
@@ -648,6 +664,11 @@ def main() -> int:
                     )
                     annotated = overlay_provisional_flybys(annotated, provisional_boxes, tracked_drawn)
             writer.write(annotated)
+            if centroid_writer is not None:
+                centroid_frame = np.zeros((height, width), dtype=np.uint8)
+                for cx, cy in detection_centroids:
+                    cv2.circle(centroid_frame, (int(cx), int(cy)), 4, 255, -1)
+                centroid_writer.write(centroid_frame)
 
             if args.display:
                 cv2.imshow("motion tracking", annotated)
@@ -658,6 +679,8 @@ def main() -> int:
     finally:
         cap.release()
         writer.release()
+        if centroid_writer is not None:
+            centroid_writer.release()
         try:
             cv2.destroyAllWindows()
         except cv2.error:
@@ -668,6 +691,8 @@ def main() -> int:
     print(f"Video: {output_video}")
     print(f"MOT: {output_mot}")
     print(f"Tracks written: {len(mot_lines)}")
+    if centroid_writer is not None:
+        print(f"Centroid video: {centroid_video}")
     return 0
 
 
