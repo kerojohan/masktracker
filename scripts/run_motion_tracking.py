@@ -666,8 +666,17 @@ def main() -> int:
             writer.write(annotated)
             if centroid_writer is not None:
                 centroid_frame = np.zeros((height, width), dtype=np.uint8)
-                for cx, cy in detection_centroids:
-                    cv2.circle(centroid_frame, (int(cx), int(cy)), 4, 255, -1)
+                drawn_ids: set[int] = set()
+                for xyxy, t_id in zip(tracked.xyxy, tracker_ids):
+                    tid = int(t_id)
+                    if tid < 0 or tid in drawn_ids:
+                        continue
+                    if tid not in confirmed_ids and tid not in provisional_ids:
+                        continue
+                    drawn_ids.add(tid)
+                    cx = int((xyxy[0] + xyxy[2]) / 2)
+                    cy = int((xyxy[1] + xyxy[3]) / 2)
+                    cv2.circle(centroid_frame, (cx, cy), 5, 255, -1)
                 centroid_writer.write(centroid_frame)
 
             if args.display:
