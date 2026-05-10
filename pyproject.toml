@@ -1,0 +1,11 @@
+[project]
+name = "tracker2"
+version = "0.1.0"
+description = "Minimal local project to test Roboflow trackers against clip.mp4"
+requires-python = ">=3.10"
+dependencies = [
+    "trackers[detection]>=2.4.0",
+]
+
+[tool.uv]
+package = false

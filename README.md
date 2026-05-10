@@ -1,0 +1,43 @@
+# tracker2
+
+Proyecto mínimo para probar `roboflow/trackers` sobre `clip.mp4`.
+
+## Preparar entorno
+
+```bash
+uv venv
+uv sync
+```
+
+## Ejecutar tracking con detector genérico de Roboflow
+
+```bash
+uv run python scripts/run_tracking.py
+```
+
+Salida esperada:
+
+- vídeo anotado en `outputs/clip.tracked.mp4`
+- resultados MOT en `outputs/clip.mot.txt`
+
+Este modo valida que `trackers` funciona, pero en este clip nocturno el detector genérico no encuentra prácticamente nada.
+
+## Ejecutar tracking por movimiento
+
+```bash
+uv run python scripts/run_motion_tracking.py
+```
+
+Salida esperada:
+
+- vídeo anotado en `outputs/clip.motion.tracked.mp4`
+- resultados MOT en `outputs/clip.motion.mot.txt`
+
+Este modo usa sustracción de fondo con OpenCV para generar detecciones y luego las pasa a `ByteTrack`.
+
+## Ajustes rápidos
+
+- Cambiar modelo: `uv run python scripts/run_tracking.py --model rfdetr-base`
+- Cambiar tracker: `uv run python scripts/run_tracking.py --tracker botsort`
+- Ver preview: `uv run python scripts/run_tracking.py --display`
+- Reducir ruido del tracking por movimiento: `uv run python scripts/run_motion_tracking.py --min-area 150 --warmup-frames 45`

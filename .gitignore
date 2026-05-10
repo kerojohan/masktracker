@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+outputs/
+debug_frames/
+clip.mp4
+vendor/
