@@ -158,41 +158,48 @@ def detections_from_mask(
     max_persistent_overlap: float,
     thin_track_aspect: float,
     thin_track_area_fraction: float,
-) -> sv.Detections:
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+) -> tuple[sv.Detections, list[tuple[float, float]]]:
+    num_labels, labels, stats, raw_centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
     frame_area = frame_shape[0] * frame_shape[1]
     max_area = frame_area * max_area_ratio
 
     boxes: list[list[float]] = []
     confidences: list[float] = []
     class_ids: list[int] = []
+    centroids: list[tuple[float, float]] = []
 
-    for contour in contours:
-        contour_area = cv2.contourArea(contour)
-        x, y, w, h = cv2.boundingRect(contour)
-        if not _shape_passes(int(w), int(h), contour_area, min_area, max_area, thin_track_aspect, thin_track_area_fraction):
+    for label_idx in range(1, num_labels):
+        left = int(stats[label_idx, cv2.CC_STAT_LEFT])
+        top = int(stats[label_idx, cv2.CC_STAT_TOP])
+        w = int(stats[label_idx, cv2.CC_STAT_WIDTH])
+        h = int(stats[label_idx, cv2.CC_STAT_HEIGHT])
+        area = float(stats[label_idx, cv2.CC_STAT_AREA])
+        cx = float(raw_centroids[label_idx, 0])
+        cy = float(raw_centroids[label_idx, 1])
+
+        if not _shape_passes(w, h, area, min_area, max_area, thin_track_aspect, thin_track_area_fraction):
             continue
 
         if persistent_mask is not None:
-            h_int = int(max(1, h))
-            w_int = int(max(1, w))
-            roi = persistent_mask[int(y) : int(y) + h_int, int(x) : int(x) + w_int]
-            overlap_ratio = float(np.count_nonzero(roi)) / float(w_int * h_int)
+            roi = persistent_mask[top : top + h, left : left + w]
+            overlap_ratio = float(np.count_nonzero(roi)) / float(w * h)
             if overlap_ratio > max_persistent_overlap:
                 continue
 
-        boxes.append([float(x), float(y), float(x + w), float(y + h)])
-        confidences.append(min(0.99, 0.5 + (contour_area / max(min_area, 1.0)) * 0.05))
+        boxes.append([float(left), float(top), float(left + w), float(top + h)])
+        confidences.append(min(0.99, 0.5 + (area / max(min_area, 1.0)) * 0.05))
         class_ids.append(0)
+        centroids.append((cx, cy))
 
     if not boxes:
-        return sv.Detections.empty()
+        return sv.Detections.empty(), []
 
-    return sv.Detections(
+    dets = sv.Detections(
         xyxy=np.asarray(boxes, dtype=np.float32),
         confidence=np.asarray(confidences, dtype=np.float32),
         class_id=np.asarray(class_ids, dtype=int),
     )
+    return dets, centroids
 
 
 def prepare_mask(frame: np.ndarray, subtractor: cv2.BackgroundSubtractor, learning_rate: float) -> np.ndarray:
@@ -487,10 +494,14 @@ def overlay_provisional_flybys(
     return annotated
 
 
-def overlay_mask(frame: np.ndarray, mask: np.ndarray, alpha: float = 0.35) -> np.ndarray:
+def overlay_mask(frame: np.ndarray, mask: np.ndarray, centroids: list[tuple[float, float]] | None = None, alpha: float = 0.35) -> np.ndarray:
     overlay = frame.copy()
     overlay[mask > 0] = (0, 0, 255)
-    return cv2.addWeighted(frame, 1.0 - alpha, overlay, alpha, 0)
+    blended = cv2.addWeighted(frame, 1.0 - alpha, overlay, alpha, 0)
+    if centroids:
+        for cx, cy in centroids:
+            cv2.circle(blended, (int(cx), int(cy)), 3, (0, 255, 255), -1)
+    return blended
 
 
 def main() -> int:
@@ -557,7 +568,7 @@ def main() -> int:
                     )
 
             mask = mask_out_persistent_motion(raw_mask, persistent_mask)
-            detections = detections_from_mask(
+            detections, detection_centroids = detections_from_mask(
                 mask,
                 frame.shape,
                 args.min_area,
@@ -615,7 +626,7 @@ def main() -> int:
 
             annotated = annotate_frame(frame, tracked, confirmed_ids, provisional_ids, track_history)
             if args.show_mask:
-                annotated = overlay_mask(annotated, raw_mask)
+                annotated = overlay_mask(annotated, raw_mask, detection_centroids)
             if args.show_provisional_flybys:
                 provisional_boxes = collect_provisional_flybys(
                     mask=mask,
