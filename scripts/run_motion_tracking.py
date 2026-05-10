@@ -121,6 +121,11 @@ def parse_args() -> argparse.Namespace:
         default=0.4,
         help="Fraction of min_area that a thin (high-aspect) blob must meet.",
     )
+    parser.add_argument(
+        "--show-mask",
+        action="store_true",
+        help="Overlay the raw foreground mask in red on the output video for debugging.",
+    )
     parser.add_argument("--display", action="store_true", help="Show a live preview window while processing.")
     return parser.parse_args()
 
@@ -482,6 +487,12 @@ def overlay_provisional_flybys(
     return annotated
 
 
+def overlay_mask(frame: np.ndarray, mask: np.ndarray, alpha: float = 0.35) -> np.ndarray:
+    overlay = frame.copy()
+    overlay[mask > 0] = (0, 0, 255)
+    return cv2.addWeighted(frame, 1.0 - alpha, overlay, alpha, 0)
+
+
 def main() -> int:
     args = parse_args()
     if not VIDEO_PATH.exists():
@@ -603,6 +614,8 @@ def main() -> int:
             ) if (confirmed_indices or provisional_indices) else np.empty((0, 4), dtype=np.float32)
 
             annotated = annotate_frame(frame, tracked, confirmed_ids, provisional_ids, track_history)
+            if args.show_mask:
+                annotated = overlay_mask(annotated, raw_mask)
             if args.show_provisional_flybys:
                 provisional_boxes = collect_provisional_flybys(
                     mask=mask,
