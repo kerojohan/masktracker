@@ -683,6 +683,12 @@ def main() -> int:
                     state = track_history.get(tid)
                     if state is None or int(state["frames"]) < 3:
                         continue
+                    displacement = float(np.hypot(
+                        float(state["last_x"]) - float(state["first_x"]),
+                        float(state["last_y"]) - float(state["first_y"]),
+                    ))
+                    if displacement < 5.0:
+                        continue
                     cx = int((xyxy[0] + xyxy[2]) / 2)
                     cy = int((xyxy[1] + xyxy[3]) / 2)
                     key = (cx, cy)
