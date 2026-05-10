@@ -272,6 +272,7 @@ def update_track_history(
                 "last_x": center_x,
                 "last_y": center_y,
                 "frames": 1,
+                "total_path": 0.0,
                 "persistent_hits": persistent_hit,
                 "persistent_frames": 1 if persistent_mask is not None else 0,
                 "max_aspect_ratio": aspect_ratio,
@@ -279,6 +280,9 @@ def update_track_history(
             }
             continue
 
+        prev_x = float(state["last_x"])
+        prev_y = float(state["last_y"])
+        state["total_path"] = float(state.get("total_path", 0.0)) + float(np.hypot(center_x - prev_x, center_y - prev_y))
         state["last_x"] = center_x
         state["last_y"] = center_y
         state["frames"] = int(state["frames"]) + 1
@@ -683,11 +687,14 @@ def main() -> int:
                     state = track_history.get(tid)
                     if state is None or int(state["frames"]) < 3:
                         continue
-                    displacement = float(np.hypot(
+                    disp = float(np.hypot(
                         float(state["last_x"]) - float(state["first_x"]),
                         float(state["last_y"]) - float(state["first_y"]),
                     ))
-                    if displacement < 5.0:
+                    frames = int(state["frames"])
+                    if disp < 5.0:
+                        continue
+                    if frames >= 5 and disp < max(30.0, float(frames) * 6.0):
                         continue
                     cx = int((xyxy[0] + xyxy[2]) / 2)
                     cy = int((xyxy[1] + xyxy[3]) / 2)
