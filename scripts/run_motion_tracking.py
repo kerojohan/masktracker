@@ -124,7 +124,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--show-mask",
         action="store_true",
-        help="Overlay the raw foreground mask in red on the output video for debugging.",
+        help="Overlay filtered motion mask (red), persistent vegetation zones (blue), and detection centroids (yellow).",
     )
     parser.add_argument("--display", action="store_true", help="Show a live preview window while processing.")
     return parser.parse_args()
@@ -494,9 +494,17 @@ def overlay_provisional_flybys(
     return annotated
 
 
-def overlay_mask(frame: np.ndarray, mask: np.ndarray, centroids: list[tuple[float, float]] | None = None, alpha: float = 0.35) -> np.ndarray:
+def overlay_mask(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    centroids: list[tuple[float, float]] | None = None,
+    persistent_mask: np.ndarray | None = None,
+    alpha: float = 0.35,
+) -> np.ndarray:
     overlay = frame.copy()
     overlay[mask > 0] = (0, 0, 255)
+    if persistent_mask is not None:
+        overlay[persistent_mask > 0] = (255, 0, 0)
     blended = cv2.addWeighted(frame, 1.0 - alpha, overlay, alpha, 0)
     if centroids:
         for cx, cy in centroids:
@@ -626,7 +634,7 @@ def main() -> int:
 
             annotated = annotate_frame(frame, tracked, confirmed_ids, provisional_ids, track_history)
             if args.show_mask:
-                annotated = overlay_mask(annotated, raw_mask, detection_centroids)
+                annotated = overlay_mask(annotated, mask, detection_centroids, persistent_mask)
             if args.show_provisional_flybys:
                 provisional_boxes = collect_provisional_flybys(
                     mask=mask,
