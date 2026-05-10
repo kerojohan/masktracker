@@ -498,13 +498,10 @@ def overlay_mask(
     frame: np.ndarray,
     mask: np.ndarray,
     centroids: list[tuple[float, float]] | None = None,
-    persistent_mask: np.ndarray | None = None,
     alpha: float = 0.35,
 ) -> np.ndarray:
     overlay = frame.copy()
     overlay[mask > 0] = (0, 0, 255)
-    if persistent_mask is not None:
-        overlay[persistent_mask > 0] = (255, 0, 0)
     blended = cv2.addWeighted(frame, 1.0 - alpha, overlay, alpha, 0)
     if centroids:
         for cx, cy in centroids:
@@ -632,20 +629,21 @@ def main() -> int:
                 [tracked[confirmed_indices].xyxy, tracked[provisional_indices].xyxy]
             ) if (confirmed_indices or provisional_indices) else np.empty((0, 4), dtype=np.float32)
 
-            annotated = annotate_frame(frame, tracked, confirmed_ids, provisional_ids, track_history)
             if args.show_mask:
-                annotated = overlay_mask(annotated, mask, detection_centroids, persistent_mask)
-            if args.show_provisional_flybys:
-                provisional_boxes = collect_provisional_flybys(
-                    mask=mask,
-                    frame_shape=frame.shape,
-                    persistent_mask=persistent_mask,
-                    min_area=args.provisional_flyby_min_area,
-                    max_area_ratio=args.max_area_ratio,
-                    min_width_height_ratio=args.provisional_flyby_min_width_height_ratio,
-                    max_persistent_overlap=args.provisional_flyby_max_persistent_overlap,
-                )
-                annotated = overlay_provisional_flybys(annotated, provisional_boxes, tracked_drawn)
+                annotated = overlay_mask(frame, mask, detection_centroids)
+            else:
+                annotated = annotate_frame(frame, tracked, confirmed_ids, provisional_ids, track_history)
+                if args.show_provisional_flybys:
+                    provisional_boxes = collect_provisional_flybys(
+                        mask=mask,
+                        frame_shape=frame.shape,
+                        persistent_mask=persistent_mask,
+                        min_area=args.provisional_flyby_min_area,
+                        max_area_ratio=args.max_area_ratio,
+                        min_width_height_ratio=args.provisional_flyby_min_width_height_ratio,
+                        max_persistent_overlap=args.provisional_flyby_max_persistent_overlap,
+                    )
+                    annotated = overlay_provisional_flybys(annotated, provisional_boxes, tracked_drawn)
             writer.write(annotated)
 
             if args.display:
