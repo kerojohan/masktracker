@@ -505,7 +505,7 @@ def overlay_mask(
     overlay[mask > 0] = (0, 0, 255)
     blended = cv2.addWeighted(frame, 1.0 - alpha, overlay, alpha, 0)
     if persistent_mask is not None:
-        blended[persistent_mask > 0] = (0, 0, 0)
+        blended[persistent_mask > 0] = frame[persistent_mask > 0]
     if centroids:
         for cx, cy in centroids:
             cv2.circle(blended, (int(cx), int(cy)), 3, (0, 255, 255), -1)
