@@ -16,6 +16,8 @@ OUTPUT_DIR = ROOT / "outputs"
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Track moving blobs in clip.mp4 using OpenCV + Roboflow trackers.")
+    parser.add_argument("--input", type=Path, default=VIDEO_PATH, help="Path to input video.")
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR, help="Output directory.")
     parser.add_argument("--min-area", type=float, default=90.0, help="Minimum contour area in pixels.")
     parser.add_argument(
         "--max-area-ratio",
@@ -529,31 +531,36 @@ def overlay_mask(
 
 def main() -> int:
     args = parse_args()
-    if not VIDEO_PATH.exists():
-        raise FileNotFoundError(f"Video not found: {VIDEO_PATH}")
+    video_path = args.input
+    output_dir = args.output_dir
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video not found: {video_path}")
 
-    OUTPUT_DIR.mkdir(exist_ok=True)
-    output_video = OUTPUT_DIR / "clip.motion.tracked.mp4"
-    output_mot = OUTPUT_DIR / "clip.motion.mot.txt"
+    output_dir.mkdir(exist_ok=True)
+    stem = video_path.stem
+    output_video = output_dir / f"{stem}.motion.tracked.mp4"
+    output_mot = output_dir / f"{stem}.motion.mot.txt"
 
-    cap = cv2.VideoCapture(str(VIDEO_PATH))
+    cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        raise RuntimeError(f"Could not open video: {VIDEO_PATH}")
+        raise RuntimeError(f"Could not open video: {video_path}")
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    writer = cv2.VideoWriter(
-        str(output_video),
-        cv2.VideoWriter_fourcc(*"mp4v"),
-        fps,
-        (width, height),
-    )
+    writer = None
+    if not args.export_centroid_video:
+        writer = cv2.VideoWriter(
+            str(output_video),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (width, height),
+        )
 
     centroid_writer = None
     if args.export_centroid_video:
-        centroid_video = OUTPUT_DIR / "clip.centroids.mp4"
+        centroid_video = output_dir / f"{stem}.centroids.mp4"
         centroid_writer = cv2.VideoWriter(
             str(centroid_video),
             cv2.VideoWriter_fourcc(*"mp4v"),
@@ -673,7 +680,8 @@ def main() -> int:
                         max_persistent_overlap=args.provisional_flyby_max_persistent_overlap,
                     )
                     annotated = overlay_provisional_flybys(annotated, provisional_boxes, tracked_drawn)
-            writer.write(annotated)
+            if writer is not None:
+                writer.write(annotated)
             if centroid_writer is not None:
                 centroid_frame = np.zeros((height, width), dtype=np.uint8)
                 drawn: set[tuple[int, int]] = set()
@@ -726,7 +734,8 @@ def main() -> int:
             frame_index += 1
     finally:
         cap.release()
-        writer.release()
+        if writer is not None:
+            writer.release()
         if centroid_writer is not None:
             centroid_writer.release()
         try:
@@ -736,7 +745,8 @@ def main() -> int:
 
     output_mot.write_text("\n".join(mot_lines) + ("\n" if mot_lines else ""), encoding="utf-8")
     print(f"Processed {frame_index} frames")
-    print(f"Video: {output_video}")
+    if writer is not None:
+        print(f"Video: {output_video}")
     print(f"MOT: {output_mot}")
     print(f"Tracks written: {len(mot_lines)}")
     if centroid_writer is not None:
